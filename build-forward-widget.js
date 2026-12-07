@@ -1,0 +1,122 @@
+import * as esbuild from 'esbuild';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Globals } from './danmu_api/configs/globals.js';
+
+const debugBuild = process.argv.includes('--debug');
+const outputFile = debugBuild ? 'dist/logvar-danmu.debug.js' : 'dist/logvar-danmu.js';
+const customPolyfillContent = fs.readFileSync('forward/custom-polyfill.js', 'utf8');
+
+const optionalModules = {
+  'danmu_api/utils/dan-any.js': `
+    export const danAnyFormats = [];
+    export function convertDanAny() { return null; }
+  `,
+  'danmu_api/utils/bangumi-data-util.js': `
+    export async function searchBangumiData() { return []; }
+    export function getBangumiDataGeneration() { return 0; }
+  `,
+  'danmu_api/sources/local.js': `
+    export default class LocalSource {
+      async search() { return []; }
+      async handleAnimes() { return []; }
+      async getComments(id, sourceName = 'local', segmentFlag = false) {
+        return segmentFlag ? { type: 'local', segmentList: [], duration: 0 } : [];
+      }
+      async getSegmentComments() { return []; }
+    }
+  `,
+  'danmu_api/utils/local-danmu-store.js': `
+    export async function findLocalDanmu() { return null; }
+  `,
+  'danmu_api/utils/local-redis-util.js': `
+    export async function setLocalRedisKey() {}
+    export async function updateLocalRedisCaches() {}
+    export async function getLocalRedisCaches() {}
+  `,
+};
+
+const forwardRuntimeCompatPlugin = {
+  name: 'forward-runtime-compat',
+  setup(build) {
+    const replacements = new Map(Object.entries(optionalModules).map(([filename, contents]) => [path.resolve(filename), contents]));
+    const httpModulePath = path.resolve('danmu_api/utils/http-util.js');
+    build.onResolve({ filter: /\.js$/ }, args => {
+      const modulePath = path.resolve(args.resolveDir, args.path);
+      if (modulePath === httpModulePath) return { path: path.resolve('forward/http-util.js') };
+      if (replacements.has(modulePath)) return { path: modulePath, namespace: 'forward-optional-modules' };
+    });
+    build.onLoad({ filter: /.*/, namespace: 'forward-optional-modules' }, args => ({
+      loader: 'js',
+      contents: replacements.get(args.path),
+    }));
+    build.onResolve({ filter: /^node:async_hooks$/ }, () => ({ path: 'async-hooks', namespace: 'forward-node-builtins' }));
+    build.onLoad({ filter: /^async-hooks$/, namespace: 'forward-node-builtins' }, () => ({
+      loader: 'js',
+      contents: `
+        export class AsyncLocalStorage {
+          getStore() { return this.store; }
+          run(store, callback, ...args) {
+            const previousStore = this.store;
+            this.store = store;
+            try { return callback(...args); }
+            finally { this.store = previousStore; }
+          }
+        }
+      `,
+    }));
+    build.onResolve({ filter: /^\.\/dictionary-data$/ }, args => {
+      if (/[\\/]node_modules[\\/]brotli[\\/]dec[\\/]dictionary\.js$/.test(args.importer)) {
+        return { path: path.resolve('node_modules/brotli/dec/dictionary-browser.js') };
+      }
+    });
+  },
+};
+
+try {
+  const result = await esbuild.build({
+    entryPoints: ['forward/runtime-entry.js'],
+    bundle: true,
+    write: false,
+    metafile: true,
+    minifySyntax: true,
+    charset: 'utf8',
+    sourcemap: false,
+    platform: 'neutral',
+    target: 'es2020',
+    outfile: outputFile,
+    format: 'esm',
+    plugins: [forwardRuntimeCompatPlugin],
+    define: {
+      widgetVersion: JSON.stringify(Globals.VERSION),
+      'globalThis.__FORWARD_WIDGET__': 'true',
+      'globalThis.__FORWARD_WIDGET_DEBUG__': String(debugBuild),
+    },
+    banner: { js: customPolyfillContent },
+    logLevel: 'silent',
+  });
+  const forbiddenInputs = Object.keys(result.metafile.inputs).filter(filename =>
+    filename === 'danmu_api/utils/http-util.js' || /node_modules\/(?:pako|node-fetch)\//.test(filename));
+  const externalImports = Object.values(result.metafile.outputs).flatMap(output => output.imports.filter(entry => entry.external));
+  if (forbiddenInputs.length || externalImports.length) {
+    throw new Error(`Unexpected Forward dependencies: ${JSON.stringify({ forbiddenInputs, externalImports })}`);
+  }
+  const transformed = await esbuild.transform(result.outputFiles[0].text, {
+    minify: !debugBuild,
+    keepNames: true,
+    charset: 'utf8',
+    target: 'es2020',
+    legalComments: 'eof',
+  });
+  const bytes = Buffer.byteLength(transformed.code);
+  if (!debugBuild && bytes > 1_000_000) throw new Error(`Forward release bundle exceeds 1,000,000 bytes: ${bytes}`);
+  fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+  fs.writeFileSync(outputFile, transformed.code);
+  fs.writeFileSync(`${outputFile}.meta.json`, JSON.stringify({ ...result.metafile, finalBytes: bytes }, null, 2));
+  console.log(`Forward widget ${debugBuild ? 'debug' : 'release'} bundle: ${outputFile} (${bytes} bytes, ${(bytes / 1024).toFixed(1)} KiB)`);
+} catch (error) {
+  console.error('Build failed:', error);
+  process.exitCode = 1;
+} finally {
+  await esbuild.stop();
+}
